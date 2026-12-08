@@ -7,6 +7,15 @@ using System.Xml.Serialization;
 
 namespace DailyTodo
 {
+    public class Subtask
+    {
+        public string Id { get; set; }
+        public string Text { get; set; }
+        public bool Done { get; set; }
+        public DateTime? CreatedAt { get; set; }
+        public DateTime? CompletedAt { get; set; }
+    }
+
     public class TodoItem
     {
         public string Id { get; set; }
@@ -16,6 +25,8 @@ namespace DailyTodo
         public DateTime? CompletedAt { get; set; }
         public DateTime? ArchivedAt { get; set; }
         public bool Archived { get; set; }
+        public List<Subtask> Subtasks { get; set; }
+        public TodoItem() { Subtasks = new List<Subtask>(); }
     }
 
     public class TodoData
@@ -59,6 +70,13 @@ namespace DailyTodo
                 if (Data == null || Data.Items == null || Data.Items.Any(t => t == null || string.IsNullOrWhiteSpace(t.Id) || t.Text == null)
                     || Data.Items.Select(t => t.Id).Distinct().Count() != Data.Items.Count)
                     throw new InvalidDataException("Invalid task data");
+                foreach (var task in Data.Items)
+                {
+                    if (task.Subtasks == null) task.Subtasks = new List<Subtask>();
+                    if (task.Subtasks.Any(s => s == null || string.IsNullOrWhiteSpace(s.Id) || s.Text == null)
+                        || task.Subtasks.Select(s => s.Id).Distinct().Count() != task.Subtasks.Count)
+                        throw new InvalidDataException("Invalid subtask data");
+                }
             }
             catch (Exception ex)
             {
@@ -70,7 +88,7 @@ namespace DailyTodo
         public bool Add(string text)
         {
             if (string.IsNullOrWhiteSpace(text) || text.Trim().Length > 200) return false;
-            Data.Items.Add(new TodoItem { Id = Guid.NewGuid().ToString("N"), Text = text.Trim(), Done = false, CreatedAt = DateTime.UtcNow });
+            Data.Items.Add(new TodoItem { Id = Guid.NewGuid().ToString("N"), Text = text.Trim(), Done = false, CreatedAt = DateTime.UtcNow, Subtasks = new List<Subtask>() });
             return true;
         }
         public void Toggle(string id)
@@ -80,7 +98,56 @@ namespace DailyTodo
             {
                 item.Done = !item.Done;
                 item.CompletedAt = item.Done ? (DateTime?)DateTime.UtcNow : null;
+                foreach (var child in item.Subtasks)
+                {
+                    child.Done = item.Done;
+                    child.CompletedAt = item.CompletedAt;
+                }
             }
+        }
+        public bool AddSubtask(string parentId, string text)
+        {
+            if (string.IsNullOrWhiteSpace(text) || text.Trim().Length > 200) return false;
+            var parent = Data.Items.Find(t => t.Id == parentId && !t.Archived);
+            if (parent == null) return false;
+            parent.Subtasks.Add(new Subtask { Id = Guid.NewGuid().ToString("N"), Text = text.Trim(), Done = false, CreatedAt = DateTime.UtcNow });
+            parent.Done = false;
+            parent.CompletedAt = null;
+            return true;
+        }
+        public bool EditSubtask(string parentId, string id, string text)
+        {
+            if (string.IsNullOrWhiteSpace(text) || text.Trim().Length > 200) return false;
+            var parent = Data.Items.Find(t => t.Id == parentId && !t.Archived);
+            var child = parent == null ? null : parent.Subtasks.Find(s => s.Id == id);
+            if (child == null) return false;
+            child.Text = text.Trim();
+            return true;
+        }
+        public bool ToggleSubtask(string parentId, string id)
+        {
+            var parent = Data.Items.Find(t => t.Id == parentId && !t.Archived);
+            var child = parent == null ? null : parent.Subtasks.Find(s => s.Id == id);
+            if (child == null) return false;
+            child.Done = !child.Done;
+            child.CompletedAt = child.Done ? (DateTime?)DateTime.UtcNow : null;
+            Reconcile(parent);
+            return true;
+        }
+        public bool DeleteSubtask(string parentId, string id)
+        {
+            var parent = Data.Items.Find(t => t.Id == parentId && !t.Archived);
+            if (parent == null || parent.Subtasks.RemoveAll(s => s.Id == id) == 0) return false;
+            Reconcile(parent);
+            return true;
+        }
+        static void Reconcile(TodoItem parent)
+        {
+            if (parent.Subtasks.Count == 0) return;
+            bool completed = parent.Subtasks.All(s => s.Done);
+            if (parent.Done == completed) return;
+            parent.Done = completed;
+            parent.CompletedAt = completed ? (DateTime?)DateTime.UtcNow : null;
         }
         public bool Edit(string id, string text)
         {

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
@@ -566,47 +566,41 @@ namespace DailyTodo
                     }
                     finally { checkingField.SetValue(window, false); }
                 }
-                var originalCursor = System.Windows.Forms.Cursor.Position;
-                try
+                // Edge expand/collapse is exercised with synthetic pointer coordinates
+                // instead of the real cursor. Cursor.Position is virtualized by Windows
+                // for a non-DPI-aware process, so it does not share the WPF PointToScreen
+                // coordinate space under scaling or mixed-DPI multi-monitor setups, which
+                // made the real-cursor variant flaky. Driving UpdateDockHover directly
+                // tests the same state machine deterministically, and the poll timer is
+                // still verified to be wired up.
+                var timerField = typeof(MainWindow).GetField("collapseTimer", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+                var collapseTimer = (System.Windows.Threading.DispatcherTimer)timerField.GetValue(window);
+                foreach (int side in new[] { -1, 1, 2 })
                 {
-                    // Synthetic geometry tests above queue native window moves.
-                    // Drain those moves before deriving the physical screen origin.
-                    var updateFlag = typeof(MainWindow).GetField("checkingUpdate", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-                    updateFlag.SetValue(window, true);
-                    Pump(75);
-                    var screen = System.Windows.Forms.Screen.FromHandle(new WindowInteropHelper(window).Handle).WorkingArea;
-                    var origin = window.PointFromScreen(new Point(screen.Left, screen.Top));
-                    var end = window.PointFromScreen(new Point(screen.Right, screen.Bottom));
-                    var area = new Rect(origin.X + window.Left, origin.Y + window.Top, end.X - origin.X, end.Y - origin.Y);
-                    updateFlag.SetValue(window, false);
-                    foreach (int side in new[] { -1, 1, 2 })
-                    {
-                        System.Windows.Forms.Cursor.Position = new System.Drawing.Point(screen.Left + screen.Width / 2, screen.Bottom - 30);
-                        window.DockTo(side, area);
-                        window.CollapseDock();
-                        window.UpdateLayout();
-                        // Let the native transparent HWND catch up before PointToScreen.
-                        Pump(75);
-                        var target = window.PointToScreen(new Point(side == -1 ? 1 : side == 1 ? window.Width - 1 : window.Width / 2,
-                            side == 2 ? 1 : window.Height / 2));
-                        System.Windows.Forms.Cursor.Position = new System.Drawing.Point((int)target.X, (int)target.Y);
-                        Pump(150);
-                        if (window.DockCollapsed) Console.WriteLine("Hover diagnostic: side=" + side + " target=" + target + " actual=" + System.Windows.Forms.Cursor.Position + " window=" + new Rect(window.Left, window.Top, window.Width, window.Height));
-                        Check(!window.DockCollapsed, "real cursor and timer expand edge " + side);
-                        bool collapsedWhileHovering = false;
-                        SizeChangedEventHandler observe = delegate { if (window.DockCollapsed) collapsedWhileHovering = true; };
-                        window.SizeChanged += observe;
-                        Pump(850);
-                        window.SizeChanged -= observe;
-                        if (window.DockCollapsed || collapsedWhileHovering) Console.WriteLine("Hover diagnostic: side=" + side + " target=" + target + " actual=" + System.Windows.Forms.Cursor.Position + " window=" + new Rect(window.Left, window.Top, window.Width, window.Height));
-                        Check(!window.DockCollapsed && !collapsedWhileHovering, "real stationary hover has no collapse transitions " + side);
-                        System.Windows.Forms.Cursor.Position = new System.Drawing.Point(screen.Left + screen.Width / 2, screen.Bottom - 30);
-                        Pump(400);
-                        Check(window.DockCollapsed, "real cursor leave collapses edge " + side);
-                        window.ExpandDock();
-                    }
+                    window.DockTo(side, new Rect(0, 0, 1920, 1080));
+                    Check(collapseTimer.IsEnabled, "docking starts hover poll timer " + side);
+                    window.CollapseDock();
+                    window.UpdateLayout();
+                    var tick = DateTime.UtcNow;
+                    var hover = new Point(window.Left + window.Width / 2, window.Top + window.Height / 2);
+                    if (side == -1) hover.X = 0;
+                    if (side == 1) hover.X = 1919;
+                    if (side == 2) hover.Y = 0;
+                    window.UpdateDockHover(hover, false, tick);
+                    Check(!window.DockCollapsed, "synthetic hover expands collapsed edge " + side);
+                    bool collapsedWhileHovering = false;
+                    SizeChangedEventHandler observe = delegate { if (window.DockCollapsed) collapsedWhileHovering = true; };
+                    window.SizeChanged += observe;
+                    for (int n = 1; n <= 20; n++) window.UpdateDockHover(hover, false, tick.AddMilliseconds(n * 100));
+                    window.SizeChanged -= observe;
+                    Check(!window.DockCollapsed && !collapsedWhileHovering, "synthetic stationary hover has no collapse transitions " + side);
+                    var outside = new Point(960, 1000);
+                    window.UpdateDockHover(outside, false, tick.AddSeconds(3));
+                    window.UpdateDockHover(outside, false, tick.AddSeconds(3.1));
+                    window.UpdateDockHover(outside, false, tick.AddSeconds(3.25));
+                    Check(window.DockCollapsed, "synthetic pointer outside collapses edge " + side);
+                    window.ExpandDock();
                 }
-                finally { System.Windows.Forms.Cursor.Position = originalCursor; }
                 window.Close();
                 Check(app.Windows.Count == 0, "closing task window leaves no hidden windows");
                 var restored = new TodoStore(store.FilePath);

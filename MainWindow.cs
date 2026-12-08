@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Windows;
@@ -17,6 +19,8 @@ namespace DailyTodo
     public partial class MainWindow : Window
     {
         readonly TodoStore store;
+        readonly JournalStore journal;
+        QuickNoteWindow quickNote;
         readonly TextBox input;
         readonly StackPanel rows;
         readonly ToggleButton pin;
@@ -24,6 +28,8 @@ namespace DailyTodo
         bool saveFailed;
         Action finishActiveEdit;
         TodoItem draggedItem;
+        readonly HashSet<string> expandedTasks = new HashSet<string>();
+        string addingSubtaskId;
         System.Windows.Forms.NotifyIcon tray;
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
@@ -66,6 +72,7 @@ namespace DailyTodo
         public MainWindow(TodoStore store, bool onlineQuotes = true)
         {
             this.store = store;
+            journal = new JournalStore(Path.Combine(Path.GetDirectoryName(store.FilePath), "journal.xml"));
             Window view;
             using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("DailyTodo.MainWindow.xaml"))
                 view = (Window)XamlReader.Load(stream);
@@ -134,6 +141,7 @@ namespace DailyTodo
                 }
             };
             Part<Button>("AddButton").Click += delegate { AddTask(); };
+            Part<Button>("QuickNoteButton").Click += delegate { ShowQuickNote(); };
             Part<Button>("HistoryButton").Click += delegate { ShowHistory(); };
             input.TextChanged += delegate { Part<TextBlock>("InputHint").Visibility = input.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed; };
             input.KeyDown += delegate(object sender, KeyEventArgs e) { if (e.Key == Key.Enter) { AddTask(); e.Handled = true; } };
@@ -151,6 +159,7 @@ namespace DailyTodo
             tray.DoubleClick += delegate { restore(); };
             var menu = new System.Windows.Forms.ContextMenuStrip();
             menu.Items.Add("显示待办", null, delegate { restore(); });
+            menu.Items.Add("速记", null, delegate { ShowQuickNote(); });
             InitializeUpdates(menu, onlineQuotes);
             menu.Items.Add("退出", null, delegate { Close(); });
             tray.ContextMenuStrip = menu;
@@ -214,15 +223,34 @@ namespace DailyTodo
             rows.Children.Clear();
             foreach (var item in store.Data.Items.Where(t => !t.Archived))
             {
+                bool expanded = expandedTasks.Contains(item.Id);
+                bool adding = addingSubtaskId == item.Id;
                 var row = new Grid { Margin = new Thickness(0, 5, 0, 5), Background = Brushes.Transparent };
+                row.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                row.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36) });
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(26) });
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(28) });
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(28) });
+                var chevron = new Button { Width = 16, Height = 30, Padding = new Thickness(0), VerticalAlignment = VerticalAlignment.Top,
+                    Margin = new Thickness(0, 3, 0, 0), ToolTip = expanded ? "收起子待办" : "展开子待办",
+                    Content = new TextBlock { Text = expanded ? "▾" : "▸", FontSize = 10, Foreground = ThemedWindow.Color("#62746A") },
+                    Visibility = item.Subtasks.Count == 0 && !adding ? Visibility.Collapsed : Visibility.Visible };
+                Grid.SetColumn(chevron, 0);
+                AutomationProperties.SetName(chevron, (expanded ? "收起子待办：" : "展开子待办：") + item.Text);
+                chevron.Click += delegate {
+                    if (expandedTasks.Contains(item.Id)) expandedTasks.Remove(item.Id);
+                    else expandedTasks.Add(item.Id);
+                    if (addingSubtaskId == item.Id) addingSubtaskId = null;
+                    RenderTasks();
+                };
                 var circle = new ToggleButton { Style = (Style)Resources["CircleStyle"], IsChecked = item.Done, VerticalAlignment = VerticalAlignment.Top };
+                Grid.SetColumn(circle, 1);
                 AutomationProperties.SetName(circle, "完成状态：" + item.Text);
                 var label = new TextBlock { Text = item.Text, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(7, 8, 4, 8), FontSize = 13 };
-                Grid.SetColumn(label, 1);
+                Grid.SetColumn(label, 2);
                 Action update = delegate
                 {
                     label.TextDecorations = item.Done ? TextDecorations.Strikethrough : null;
@@ -236,22 +264,26 @@ namespace DailyTodo
                     update();
                     UpdateProgress();
                     Save();
+                    if (item.Subtasks.Count > 0) RenderTasks();
                 };
                 circle.Checked += toggle;
                 circle.Unchecked += toggle;
                 var delete = new Button { Content = "×", FontSize = 17, Padding = new Thickness(0), Width = 26, Height = 30, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 3, 0, 0), ToolTip = "删除事项" };
                 delete.Style = (Style)Resources["RowActionStyle"];
                 AutomationProperties.SetName(delete, "删除：" + item.Text);
-                Grid.SetColumn(delete, 3);
-                delete.Click += delegate { store.Delete(item.Id); RenderTasks(); Save(); input.Focus(); };
+                Grid.SetColumn(delete, 5);
+                delete.Click += delegate {
+                    if (finishActiveEdit != null) finishActiveEdit();
+                    if (item.Subtasks.Count > 0 && !Confirm("删除事项？", "此事项包含 " + item.Subtasks.Count + " 个子待办，将一并删除。", "删除", "取消")) return;
+                    store.Delete(item.Id); expandedTasks.Remove(item.Id); RenderTasks(); Save(); input.Focus();
+                };
                 row.Children.Add(circle);
                 row.Children.Add(label);
-                row.Children.Add(delete);
                 var editor = new TextBox { Text = item.Text, MaxLength = 200, TextWrapping = TextWrapping.Wrap,
                     FontSize = 13, Margin = new Thickness(3, 3, 3, 3), Style = (Style)Resources["InlineEditStyle"],
                     VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed,
                     Foreground = Foreground };
-                Grid.SetColumn(editor, 1);
+                Grid.SetColumn(editor, 2);
                 AutomationProperties.SetName(editor, "编辑待办事项");
                 Button archive = null;
                 label.ToolTip = "拖动调整顺序 · 双击编辑 · Enter 保存 · Esc 取消";
@@ -287,21 +319,174 @@ namespace DailyTodo
                     }
                 };
                 editor.LostKeyboardFocus += delegate { finish(true); };
-                row.Children.Add(editor);
                 archive = new Button { Style = (Style)Resources["RowActionStyle"], Width = 26, Height = 30, Padding = new Thickness(0),
                     Margin = new Thickness(0, 3, 0, 0), VerticalAlignment = VerticalAlignment.Top, ToolTip = "归档到历史记录",
                     Content = new System.Windows.Shapes.Path { Width = 15, Height = 15, Stretch = Stretch.Uniform,
                         Data = Geometry.Parse("M 1,2 L 17,2 L 17,6 L 1,6 Z M 3,6 L 3,17 L 15,17 L 15,6 M 7,10 L 11,10"), Stroke = ThemedWindow.Color("#62746A"), StrokeThickness = 1.5 } };
-                Grid.SetColumn(archive, 2);
+                Grid.SetColumn(archive, 4);
                 AutomationProperties.SetName(archive, "归档：" + item.Text);
-                archive.Click += delegate { if (finishActiveEdit != null) finishActiveEdit(); store.Archive(item.Id); RenderTasks(); Save(); input.Focus(); };
+                archive.Click += delegate { if (finishActiveEdit != null) finishActiveEdit(); store.Archive(item.Id); expandedTasks.Remove(item.Id); RenderTasks(); Save(); input.Focus(); };
+                row.Children.Add(delete);
+                row.Children.Add(editor);
                 row.Children.Add(archive);
+                row.Children.Add(chevron);
+                var addSubtask = new Button { Style = (Style)Resources["RowActionStyle"], Width = 26, Height = 30, Padding = new Thickness(0),
+                    Margin = new Thickness(0, 3, 0, 0), VerticalAlignment = VerticalAlignment.Top, ToolTip = "添加子待办",
+                    Content = new TextBlock { Text = "+", FontSize = 17, Foreground = ThemedWindow.Color("#62746A") } };
+                Grid.SetColumn(addSubtask, 3);
+                AutomationProperties.SetName(addSubtask, "添加子待办：" + item.Text);
+                addSubtask.Click += delegate {
+                    if (finishActiveEdit != null) finishActiveEdit();
+                    expandedTasks.Add(item.Id);
+                    addingSubtaskId = item.Id;
+                    RenderTasks();
+                };
+                row.Children.Add(addSubtask);
+                var children = BuildSubtaskPanel(item, expanded, adding);
+                Grid.SetRow(children, 1);
+                Grid.SetColumn(children, 0);
+                Grid.SetColumnSpan(children, 6);
+                row.Children.Add(children);
                 var card = new Border { Child = row, BorderBrush = ThemedWindow.Color("#ECEEE7"), BorderThickness = new Thickness(0, 0, 0, 1) };
                 EnableReordering(card, label, item);
                 rows.Children.Add(card);
             }
             Part<StackPanel>("EmptyState").Visibility = rows.Children.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
             UpdateProgress();
+        }
+
+        StackPanel BuildSubtaskPanel(TodoItem item, bool expanded, bool adding)
+        {
+            var panel = new StackPanel { Margin = new Thickness(52, 0, 4, 6), Visibility = expanded ? Visibility.Visible : Visibility.Collapsed };
+            if (!expanded) return panel;
+            if (!adding && item.Subtasks.Count > 0)
+                panel.Children.Add(new TextBlock { Text = item.Subtasks.Count(s => s.Done) + " / " + item.Subtasks.Count,
+                    FontSize = 10, Foreground = ThemedWindow.Color("#778277"), Margin = new Thickness(0, 0, 0, 4) });
+            foreach (var child in item.Subtasks)
+                panel.Children.Add(BuildSubtaskRow(item, child));
+            if (adding)
+            {
+                var addRow = new Grid { Margin = new Thickness(0, 3, 0, 3) };
+                addRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(28) });
+                addRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                var plus = new TextBlock { Text = "+", FontSize = 13, Foreground = ThemedWindow.Color("#778277"), VerticalAlignment = VerticalAlignment.Center };
+                Grid.SetColumn(plus, 0);
+                var field = new TextBox { MaxLength = 200, FontSize = 12, Padding = new Thickness(6, 4, 6, 4),
+                    Style = (Style)Resources["InlineEditStyle"], VerticalAlignment = VerticalAlignment.Center };
+                Grid.SetColumn(field, 1);
+                AutomationProperties.SetName(field, "新的子待办事项");
+                addRow.Children.Add(plus);
+                addRow.Children.Add(field);
+                panel.Children.Add(addRow);
+                bool submitted = false;
+                Action<bool> submit = delegate(bool keepOpen) {
+                    if (submitted) return;
+                    submitted = true;
+                    string text = field.Text;
+                    if (!string.IsNullOrWhiteSpace(text))
+                    {
+                        if (!store.AddSubtask(item.Id, text)) { field.Focus(); return; }
+                        Save();
+                    }
+                    addingSubtaskId = keepOpen ? item.Id : null;
+                    RenderTasks();
+                    if (keepOpen) Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(delegate { FocusSubtaskInput(item.Id); }));
+                };
+                field.KeyDown += delegate(object sender, KeyEventArgs e) {
+                    if (e.Key == Key.Enter) { submit(true); e.Handled = true; }
+                    else if (e.Key == Key.Escape) { addingSubtaskId = null; RenderTasks(); e.Handled = true; }
+                };
+                field.LostKeyboardFocus += delegate { if (addingSubtaskId == item.Id) submit(false); };
+                Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(delegate { FocusSubtaskInput(item.Id); }));
+            }
+            return panel;
+        }
+
+        void FocusSubtaskInput(string parentId)
+        {
+            foreach (Border card in rows.Children)
+            {
+                var row = card.Child as Grid;
+                if (row == null) continue;
+                foreach (var node in row.Children)
+                {
+                    var panel = node as StackPanel;
+                    if (panel == null) continue;
+                    foreach (var element in panel.Children)
+                    {
+                        var grid = element as Grid;
+                        if (grid == null) continue;
+                        foreach (var inputNode in grid.Children)
+                        {
+                            var field = inputNode as TextBox;
+                            if (field != null && AutomationProperties.GetName(field) == "新的子待办事项")
+                            {
+                                field.Focus();
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        StackPanel BuildSubtaskRow(TodoItem parent, Subtask child)
+        {
+            var line = new StackPanel { Margin = new Thickness(0, 2, 0, 2) };
+            var grid = new Grid();
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(28) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(24) });
+            var check = new ToggleButton { Style = (Style)Resources["CircleStyle"], Width = 24, Height = 24, IsChecked = child.Done, VerticalAlignment = VerticalAlignment.Center };
+            AutomationProperties.SetName(check, "子待办完成状态：" + child.Text);
+            var label = new TextBlock { Text = child.Text, TextWrapping = TextWrapping.Wrap, FontSize = 12, VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(4, 4, 4, 4), Foreground = ThemedWindow.Color(child.Done ? "#778277" : "#293831"),
+                TextDecorations = child.Done ? TextDecorations.Strikethrough : null };
+            Grid.SetColumn(label, 1);
+            var delete = new Button { Content = "×", FontSize = 13, Width = 22, Height = 22, Padding = new Thickness(0),
+                Style = (Style)Resources["RowActionStyle"], ToolTip = "删除子待办", VerticalAlignment = VerticalAlignment.Center };
+            AutomationProperties.SetName(delete, "删除子待办：" + child.Text);
+            Grid.SetColumn(delete, 2);
+            RoutedEventHandler toggle = delegate {
+                store.ToggleSubtask(parent.Id, child.Id);
+                Save();
+                RenderTasks();
+            };
+            check.Checked += toggle;
+            check.Unchecked += toggle;
+            delete.Click += delegate { store.DeleteSubtask(parent.Id, child.Id); Save(); RenderTasks(); };
+            var editor = new TextBox { Text = child.Text, MaxLength = 200, FontSize = 12, Padding = new Thickness(6, 4, 6, 4),
+                Style = (Style)Resources["InlineEditStyle"], Visibility = Visibility.Collapsed, VerticalAlignment = VerticalAlignment.Center };
+            Grid.SetColumn(editor, 1);
+            AutomationProperties.SetName(editor, "编辑子待办事项");
+            Action<bool> finish = delegate(bool save) {
+                if (editor.Visibility != Visibility.Visible) return;
+                if (save && store.EditSubtask(parent.Id, child.Id, editor.Text)) Save();
+                editor.Visibility = Visibility.Collapsed;
+                label.Visibility = Visibility.Visible;
+                if (save) RenderTasks();
+                else { label.Text = child.Text; }
+            };
+            Action begin = delegate {
+                editor.Text = child.Text;
+                label.Visibility = Visibility.Collapsed;
+                editor.Visibility = Visibility.Visible;
+                editor.Focus();
+                editor.SelectAll();
+            };
+            label.MouseLeftButtonDown += delegate(object sender, MouseButtonEventArgs e) {
+                if (e.ClickCount == 2) { begin(); e.Handled = true; }
+            };
+            editor.KeyDown += delegate(object sender, KeyEventArgs e) {
+                if (e.Key == Key.Enter || e.Key == Key.Escape) { finish(e.Key == Key.Enter); e.Handled = true; }
+            };
+            editor.LostKeyboardFocus += delegate { finish(true); };
+            grid.Children.Add(check);
+            grid.Children.Add(label);
+            grid.Children.Add(delete);
+            grid.Children.Add(editor);
+            line.Children.Add(grid);
+            return line;
         }
 
         void EnableReordering(Border card, TextBlock label, TodoItem item)
@@ -376,6 +561,16 @@ namespace DailyTodo
                 Part<TextBlock>("SaveLabel").ToolTip = ex.Message;
                 return false;
             }
+        }
+
+        void ShowQuickNote()
+        {
+            if (finishActiveEdit != null) finishActiveEdit();
+            if (quickNote != null && quickNote.IsVisible) { quickNote.Activate(); return; }
+            quickNote = new QuickNoteWindow(this, journal);
+            quickNote.Owner = null;
+            quickNote.Closed += delegate { quickNote = null; };
+            quickNote.Show();
         }
 
         void OnClosing(object sender, CancelEventArgs e)
